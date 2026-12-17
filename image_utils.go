@@ -218,15 +218,15 @@ func quotesAsBlockPrefixedText(ctx context.Context, lines []string) []string {
 			submatch := nostrNoteNeventMatcher.FindStringSubmatch(matchText)
 			nip19 := submatch[0][6:]
 
-			event, _, err := getEvent(ctx, nip19, false)
-			if err != nil {
+			event, _ := getEvent(ctx, nip19, false)
+			if event == nil {
 				// error case concat this to previous block
 				blocks[b] += matchText
 				continue
+			} else {
+				// add a new block with the quoted text
+				blocks = append(blocks, BLOCK+" "+event.Content)
 			}
-
-			// add a new block with the quoted text
-			blocks = append(blocks, BLOCK+" "+event.Content)
 
 			// increase block count
 			b++
@@ -277,6 +277,7 @@ func fetchImageFromURL(ctx context.Context, url string) (image.Image, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Millisecond*350)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req.Header.Set("User-Agent", userAgent)
 	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch image from %s: %w", url, err)

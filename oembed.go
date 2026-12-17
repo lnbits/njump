@@ -40,8 +40,12 @@ func renderOEmbed(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	targetURL, err := url.Parse(r.URL.Query().Get("url"))
-	if err != nil {
-		http.Error(w, "invalid url: "+err.Error(), 400)
+	if err != nil || !strings.Contains(targetURL.Path, "/") {
+		msg := "unexpected url path"
+		if err != nil {
+			msg = err.Error()
+		}
+		http.Error(w, "invalid url: "+msg, 400)
 		return
 	}
 	code := strings.Split(targetURL.Path, "/")[1]
@@ -53,11 +57,16 @@ func renderOEmbed(w http.ResponseWriter, r *http.Request) {
 
 	host := r.Header.Get("X-Forwarded-Host")
 
-	data, err := grabData(ctx, code, false)
+	data, err := grabData(ctx, code)
 	if err != nil {
-		w.Header().Set("Cache-Control", "max-age=180")
-		log.Warn().Err(err).Str("code", code).Msg("event not found on oembed")
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Err(err).Str("code", code).Msg("event error on oembed")
 		http.Error(w, "error fetching event: "+err.Error(), http.StatusNotFound)
+		return
+	} else if data.event.Event == nil {
+		w.Header().Set("Cache-Control", "public, s-maxage=1200, max-age=1200")
+		log.Warn().Err(err).Str("code", code).Msg("event not found on oembed")
+		http.Error(w, "no event found", http.StatusNotFound)
 		return
 	}
 
@@ -82,6 +91,8 @@ func renderOEmbed(w http.ResponseWriter, r *http.Request) {
 		res.Type = "rich"
 		res.HTML = data.content
 	}
+
+	w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
 
 	format := r.URL.Query().Get("format")
 	if format == "xml" {

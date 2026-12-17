@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
-	"github.com/nbd-wtf/go-nostr/nip11"
+	"fiatjaf.com/nostr/nip11"
 )
+
+var validRelayHostname = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+(:[0-9]{1,5})?(/[^:@]*)?$`)
 
 func renderRelayPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -35,10 +39,11 @@ func renderRelayPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// relay metadata
-	info, _ := nip11.Fetch(ctx, hostname)
-	if info.Name == "" {
-		info.Name = hostname
+	// crawlers follow mangled links like /r/nostur:intent:web+nostr:relay.example.com
+	// endlessly, and every one of them costs a relay dial that only ends in a timeout
+	if !validRelayHostname.MatchString(hostname) {
+		http.NotFound(w, r)
+		return
 	}
 
 	// last notes
@@ -62,36 +67,53 @@ func renderRelayPage(w http.ResponseWriter, r *http.Request) {
 		lastEventAt = &now
 	}
 
-	if len(renderableLastNotes) != 0 {
-		w.Header().Set("Cache-Control", "max-age=3600")
-	} else {
-		w.Header().Set("Cache-Control", "max-age=60")
+	// relay metadata
+	info, _ := nip11.Fetch(ctx, hostname)
+	if info.Name == "" {
+		info.Name = hostname
 	}
 
+	if len(renderableLastNotes) != 0 {
+		w.Header().Set("Cache-Control", "public, immutable, max-age=86400, s-maxage=86400")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=86400, s-maxage=1200")
+	}
+
+	var err error
 	if isSitemap {
 		w.Header().Add("content-type", "text/xml")
-		w.Write([]byte(XML_HEADER))
-		SitemapTemplate.Render(w, &SitemapPage{
+
+		var buf bytes.Buffer
+		buf.WriteString(XML_HEADER)
+		err = SitemapTemplate.Render(&buf, &SitemapPage{
 			Host:          s.Domain,
 			ModifiedAt:    lastEventAt.Format("2006-01-02T15:04:05Z07:00"),
 			LastNotes:     renderableLastNotes,
 			RelayHostname: hostname,
 			Info:          info,
 		})
+		if err == nil {
+			w.Write(buf.Bytes())
+		}
 
 	} else if isRSS {
 		w.Header().Add("content-type", "text/xml")
-		w.Write([]byte(XML_HEADER))
-		RSSTemplate.Render(w, &RSSPage{
+
+		var buf bytes.Buffer
+		buf.WriteString(XML_HEADER)
+		err = RSSTemplate.Render(&buf, &RSSPage{
 			Host:          s.Domain,
 			ModifiedAt:    lastEventAt.Format("2006-01-02T15:04:05Z07:00"),
 			LastNotes:     renderableLastNotes,
 			RelayHostname: hostname,
 			Info:          info,
 		})
+		if err == nil {
+			w.Write(buf.Bytes())
+		}
 
 	} else {
-		relayTemplate(RelayPageParams{
+		err = relayTemplate(RelayPageParams{
 			HeadParams: HeadParams{IsProfile: false},
 			Info:       info,
 			Hostname:   hostname,
@@ -100,5 +122,9 @@ func renderRelayPage(w http.ResponseWriter, r *http.Request) {
 			ModifiedAt: lastEventAt.Format("2006-01-02T15:04:05Z07:00"),
 			Clients:    generateClientList(-1, hostname),
 		}).Render(ctx, w)
+	}
+
+	if err != nil {
+		log.Warn().Err(err).Msg("error rendering tmpl")
 	}
 }

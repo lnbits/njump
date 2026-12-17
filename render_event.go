@@ -2,7 +2,6 @@ package main
 
 import (
 	_ "embed"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -12,10 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip05"
+	"fiatjaf.com/nostr/nip19"
 	"github.com/a-h/templ"
-	"github.com/nbd-wtf/go-nostr"
-	"github.com/nbd-wtf/go-nostr/nip05"
-	"github.com/nbd-wtf/go-nostr/nip19"
 	"github.com/pelletier/go-toml"
 )
 
@@ -35,9 +34,8 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 	prefix, decoded, err := nip19.Decode(code)
 	if err != nil {
 		// if it's a 32-byte hex assume it's an event id
-		if _, err := hex.DecodeString(code); err == nil && len(code) == 64 {
-			redirectNevent, _ := nip19.EncodeEvent(code, []string{}, "")
-			http.Redirect(w, r, "/"+redirectNevent, http.StatusFound)
+		if id, err := nostr.IDFromHex(code); err == nil {
+			http.Redirect(w, r, "/"+nip19.EncodeNevent(id, nil, nostr.ZeroPK), http.StatusFound)
 			return
 		}
 
@@ -48,7 +46,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// otherwise error
-		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=86400, max-age=86400")
 		log.Warn().Err(err).Str("code", code).Msg("invalid code")
 		w.WriteHeader(http.StatusNotFound)
 		errorTemplate(ErrorPageParams{Errors: err.Error()}).Render(ctx, w)
@@ -63,50 +61,33 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// get data for this event
-	data, err := grabData(ctx, code, true)
+	data, err := grabData(ctx, code)
 	if err != nil {
-		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Err(err).Str("code", code).Msg("event error on render_event")
+		http.Error(w, "error fetching event: "+err.Error(), http.StatusNotFound)
+		return
+	} else if data.event.Event == nil {
+		w.Header().Set("Cache-Control", "public, s-maxage=1200, max-age=1200")
 		log.Warn().Err(err).Str("code", code).Msg("event not found on render_event")
-		w.WriteHeader(http.StatusNotFound)
-		errorTemplate(ErrorPageParams{Errors: err.Error(), Clients: generateClientList(999999, code)}).Render(ctx, w)
+		http.Error(w, "no event found", http.StatusNotFound)
 		return
 	}
 
 	// if we originally got a note code or an nevent with no hints
 	// augment the URL to point to an nevent with hints -- redirect
-	if p, ok := decoded.(nostr.EventPointer); (ok && p.Author == "" && len(p.Relays) == 0) || prefix == "note" {
+	if p, ok := decoded.(nostr.EventPointer); (ok && p.Author == nostr.ZeroPK && len(p.Relays) == 0 && data.nevent != code) || prefix == "note" {
 		url := "/" + data.nevent
 		if r.URL.RawQuery != "" {
 			url += "?" + r.URL.RawQuery
 		}
+		time.Sleep(time.Millisecond * 500)
 		http.Redirect(w, r, url, http.StatusFound)
 		return
 	}
 
 	// from here onwards we know we're rendering an event
-	//
-
-	// banned or unallowed conditions
-	if banned, reason := internal.isBannedEvent(data.event.ID); banned {
-		w.Header().Set("Cache-Control", "max-age=60")
-		log.Warn().Err(err).Str("code", code).Str("reason", reason).Msg("event banned")
-		http.Error(w, "event banned", http.StatusNotFound)
-		return
-	}
-	if banned, reason := internal.isBannedPubkey(data.event.PubKey); banned {
-		w.Header().Set("Cache-Control", "max-age=60")
-		log.Warn().Err(err).Str("code", code).Str("reason", reason).Msg("pubkey banned")
-		http.Error(w, "pubkey banned", http.StatusNotFound)
-		return
-	}
-	hasURL := urlRegex.MatchString(data.event.Content)
-	if isMaliciousBridged(data.event.author) ||
-		(hasURL && hasProhibitedWordOrTag(data.event.Event)) ||
-		(hasURL && hasExplicitMedia(ctx, data.event.Event)) {
-		log.Warn().Str("event", data.nevent).Msg("detect prohibited content")
-		http.Error(w, "event is not allowed", http.StatusNotFound)
-		return
-	}
+	sys.TrackEventAccessTime(data.event.ID)
 
 	// gather page style from user-agent
 	style := getPreviewStyle(r)
@@ -119,7 +100,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 
 	useTextImage := false
 
-	if data.event.Kind == 1 || data.event.Kind == 11 || data.event.Kind == 1111 || data.event.Kind == 30023 {
+	if data.event.Kind == 1 || data.event.Kind == 9 || data.event.Kind == 11 || data.event.Kind == 1111 || data.event.Kind == 30023 {
 		if data.image == "" && data.video == "" && len(data.event.Content) > 133 {
 			useTextImage = true
 		}
@@ -133,11 +114,11 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 	if tgiv := r.URL.Query().Get("tgiv"); tgiv == "true" || (style == StyleTelegram && tgiv != "false") {
 		// do telegram instant preview (only works on telegram mobile apps, not desktop)
 		if data.event.Kind == 30023 || // do it for longform articles
-			((data.event.Kind == 1 || data.event.Kind == 11 || data.event.Kind == 1111) && len(data.event.Content) > 650) || // or very long notes/group messages
+			((data.event.Kind == 1 || data.event.Kind == 9 || data.event.Kind == 11 || data.event.Kind == 1111) && len(data.event.Content) > 650) || // or very long notes/group messages
 			(data.parentLink != "") || // or notes that are replies (so we can navigate to them from telegram)
 			(strings.Contains(data.content, "nostr:")) || // or notes that quote other stuff (idem)
 			// or shorter notes that should be using text-to-image stuff but are not because they have video or images
-			((data.event.Kind == 1 || data.event.Kind == 11 || data.event.Kind == 1111) && len(data.event.Content)-len(data.image) > 133 && !useTextImage) ||
+			((data.event.Kind == 1 || data.event.Kind == 9 || data.event.Kind == 11 || data.event.Kind == 1111) && len(data.event.Content)-len(data.image) > 133 && !useTextImage) ||
 			(data.event.Kind == 20) {
 
 			data.templateId = TelegramInstantView
@@ -151,7 +132,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 	if data.event.Kind >= 30000 && data.event.Kind < 40000 {
 		tValue := "~"
 		for _, tag := range data.event.Tags {
-			if tag[0] == "t" {
+			if len(tag) >= 2 && tag[0] == "t" {
 				tValue = tag[1]
 				break
 			}
@@ -262,22 +243,29 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		placeholderTag := "#[" + fmt.Sprintf("%d", i) + "]"
-		nreplace := ""
-		if tag[0] == "p" {
-			nreplace, _ = nip19.EncodePublicKey(tag[1])
-		} else if tag[0] == "e" {
-			nreplace, _ = nip19.EncodeEvent(tag[1], []string{}, "")
-		} else {
+		var nreplace nostr.Pointer
+		var err error
+		switch tag[0] {
+		case "p", "P":
+			nreplace, err = nostr.ProfilePointerFromTag(tag)
+		case "e", "E":
+			nreplace, err = nostr.EventPointerFromTag(tag)
+		case "a", "A":
+			nreplace, err = nostr.EventPointerFromTag(tag)
+		default:
 			continue
 		}
-		data.content = strings.ReplaceAll(data.content, placeholderTag, "nostr:"+nreplace)
+		if err != nil {
+			continue
+		}
+		data.content = strings.ReplaceAll(data.content, placeholderTag, "nostr:"+nip19.EncodePointer(nreplace))
 	}
 	if data.event.Kind == 30023 || data.event.Kind == 30024 {
 		// Remove duplicate title inside the body
 		data.content = strings.ReplaceAll(data.content, "# "+data.event.subject, "")
 		data.content = mdToHTML(data.content, data.templateId == TelegramInstantView)
 	} else if data.event.Kind == 30818 {
-		data.content = asciidocToHTML(data.content)
+		data.content = djotToHTML(data.content)
 	} else {
 		// Escape HTML first
         data.content = html.EscapeString(data.content)
@@ -292,10 +280,9 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	if data.templateId == TelegramInstantView {
 		w.Header().Set("Cache-Control", "no-cache")
-	} else if len(data.content) != 0 {
-		w.Header().Set("Cache-Control", "max-age=604800")
 	} else {
-		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800, stale-while-revalidate=31536000")
+		w.Header().Set("ETag", data.event.ID.Hex())
 	}
 
 	// oembed discovery
@@ -319,7 +306,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 		KindDescription: data.kindDescription,
 		KindNIP:         data.kindNIP,
 		EventJSON:       toJSONHTML(data.event.Event),
-		Kind:            data.event.Kind,
+		Kind:            int(data.event.Kind),
 		SeenOn:          data.event.relays,
 		Metadata:        data.event.author,
 	}
@@ -394,10 +381,12 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 				NaddrNaked:  data.naddrNaked,
 				NeventNaked: data.neventNaked,
 			},
-			Clients:          generateClientList(data.event.Kind, data.nevent),
+			Clients:          generateClientList(int(data.event.Kind), data.nevent),
 			Details:          detailsData,
 			Content:          template.HTML(content),
 			TitleizedContent: titleizedContent,
+			GroupName:        data.Kind39000Metadata.Name,
+			GroupLink:        data.Kind39000Metadata.Address.Code(),
 		}
 
 		component = noteTemplate(params, isEmbed)
@@ -424,7 +413,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 				NaddrNaked:  data.naddrNaked,
 				NeventNaked: data.neventNaked,
 			},
-			Clients:          generateClientList(data.event.Kind, data.naddr),
+			Clients:          generateClientList(int(data.event.Kind), data.naddr),
 			Details:          detailsData,
 			Content:          template.HTML(data.content),
 			Cover:            data.cover,
@@ -445,7 +434,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			},
 
 			Details: detailsData,
-			Clients: generateClientList(data.event.Kind, data.nevent),
+			Clients: generateClientList(int(data.event.Kind), data.nevent),
 
 			FileMetadata: *data.kind1063Metadata,
 			IsImage:      data.kind1063Metadata.IsImage(),
@@ -468,9 +457,9 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 
 			Details:   detailsData,
 			LiveEvent: *data.kind30311Metadata,
-			Clients: generateClientList(data.event.Kind, data.naddr,
+			Clients: generateClientList(int(data.event.Kind), data.naddr,
 				func(c ClientReference, s string) string {
-					if c == nostrudel {
+					if c.ID == "nostrudel" {
 						s = strings.Replace(s, "/u/", "/streams/", 1)
 					}
 					return s
@@ -493,7 +482,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			Details:          detailsData,
 			Content:          template.HTML(data.content),
 			TitleizedContent: titleizedContent,
-			Clients:          generateClientList(data.event.Kind, data.naddr),
+			Clients:          generateClientList(int(data.event.Kind), data.naddr),
 		}
 
 		component = liveEventMessageTemplate(params, isEmbed)
@@ -506,7 +495,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 		// Fallback for deprecated 'name' field
 		if data.kind31922Or31923Metadata.Title == "" {
 			for _, tag := range data.event.Tags {
-				if tag[0] == "name" {
+				if len(tag) >= 2 && tag[0] == "name" {
 					data.kind31922Or31923Metadata.Title = tag[1]
 					break
 				}
@@ -551,7 +540,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			CalendarEvent: *data.kind31922Or31923Metadata,
 			Details:       detailsData,
 			Content:       template.HTML(data.content),
-			Clients:       generateClientList(data.event.Kind, data.naddr),
+			Clients:       generateClientList(int(data.event.Kind), data.naddr),
 		}
 
 		component = calendarEventTemplate(params, isEmbed)
@@ -577,13 +566,13 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			Details:     detailsData,
 			Content:     data.content,
 			Clients: generateClientList(
-				data.event.Kind,
+				int(data.event.Kind),
 				data.naddr,
 				func(client ClientReference, url string) string {
 					return strings.Replace(url, "{handle}", data.Kind30818Metadata.Handle, -1)
 				},
 				func(client ClientReference, url string) string {
-					return strings.Replace(url, "{authorPubkey}", data.event.PubKey, -1)
+					return strings.Replace(url, "{authorPubkey}", data.event.PubKey.Hex(), -1)
 				},
 				func(client ClientReference, url string) string {
 					return strings.Replace(url, "{npub}", data.event.author.Npub(), -1)
@@ -592,6 +581,48 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 		}
 
 		component = wikiEventTemplate(params, isEmbed)
+
+	case FollowSet:
+		contactCount := len(data.Nip51SetMetadata.Contacts)
+		opengraph.Superscript = fmt.Sprintf("follow set with %d contacts", contactCount)
+		opengraph.Subscript = "by " + data.event.author.ShortName()
+
+		params := FollowSetPageParams{
+			BaseEventPageParams: baseEventPageParams,
+			OpenGraphParams:     opengraph,
+			HeadParams: HeadParams{
+				IsProfile:   false,
+				NaddrNaked:  data.naddrNaked,
+				NeventNaked: data.neventNaked,
+			},
+			FollowSet: data.Nip51SetMetadata,
+			Details:   detailsData,
+			Content:   basicFormatting(data.content, false, false, false),
+			Clients:   generateClientList(int(data.event.Kind), data.naddr),
+		}
+
+		component = followSetTemplate(params, isEmbed)
+
+	case StarterPack:
+		contactCount := len(data.Nip51SetMetadata.Contacts)
+		opengraph.Superscript = fmt.Sprintf("starter pack with %d contacts", contactCount)
+		opengraph.Subscript = "by " + data.event.author.ShortName()
+
+		params := StarterPackPageParams{
+			BaseEventPageParams: baseEventPageParams,
+			OpenGraphParams:     opengraph,
+			HeadParams: HeadParams{
+				IsProfile:   false,
+				NaddrNaked:  data.naddrNaked,
+				NeventNaked: data.neventNaked,
+			},
+			StarterPack: data.Nip51SetMetadata,
+			Details:     detailsData,
+			Content:     basicFormatting(data.content, false, false, false),
+			Clients:     generateClientList(int(data.event.Kind), data.naddr),
+		}
+
+		component = starterPackTemplate(params, isEmbed)
 
 	case Highlight:
 		if data.Kind9802Metadata.Comment == "" {
@@ -615,10 +646,66 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			Content:        template.HTML(data.content),
 			HighlightEvent: data.Kind9802Metadata,
 			Details:        detailsData,
-			Clients:        generateClientList(data.event.Kind, data.nevent),
+			Clients:        generateClientList(int(data.event.Kind), data.nevent),
 		}
 
 		component = highlightTemplate(params, isEmbed)
+
+	case GroupMetadata:
+		naddr := data.naddr
+		if naddr == "" && data.event.Tags.Find("d") != nil {
+			naddr = nip19.EncodeNaddr(data.event.PubKey, data.event.Kind, data.event.Tags.Find("d")[1], nil)
+		}
+
+		groupId := ""
+		if dTag := data.event.Tags.Find("d"); dTag != nil {
+			groupId = dTag[1]
+		}
+		groupName := ""
+		if nameTag := data.event.Tags.Find("name"); nameTag != nil && len(nameTag) > 1 {
+			groupName = nameTag[1]
+		}
+		groupPicture := ""
+		if picTag := data.event.Tags.Find("picture"); picTag != nil && len(picTag) > 1 {
+			groupPicture = picTag[1]
+		}
+		groupAbout := ""
+		if aboutTag := data.event.Tags.Find("about"); aboutTag != nil && len(aboutTag) > 1 {
+			groupAbout = aboutTag[1]
+		}
+
+		opengraph.Superscript = data.event.authorLong() + " on Nostr"
+		if groupName != "" {
+			opengraph.Subscript = fmt.Sprintf("Group: %s (%s)", groupName, groupId)
+		} else {
+			opengraph.Subscript = fmt.Sprintf("Group: %s", groupId)
+		}
+		if groupPicture != "" {
+			opengraph.Image = groupPicture
+		}
+		opengraph.Text = groupAbout
+
+		params := GroupMetadataPageParams{
+			BaseEventPageParams: baseEventPageParams,
+			OpenGraphParams:     opengraph,
+			HeadParams: HeadParams{
+				IsProfile:   false,
+				Oembed:      oembed,
+				NaddrNaked:  data.naddrNaked,
+				NeventNaked: data.neventNaked,
+			},
+			Details:          detailsData,
+			Content:          template.HTML(data.content),
+			TitleizedContent: titleizedContent,
+			GroupId:          groupId,
+			GroupName:        groupName,
+			GroupPicture:     groupPicture,
+			GroupAbout:       groupAbout,
+			Naddr:            naddr,
+			Clients:          generateClientList(int(data.event.Kind), naddr),
+		}
+
+		component = groupMetadataTemplate(params, isEmbed)
 
 	case Other:
 		detailsData.HideDetails = false // always open this since we know nothing else about the event
@@ -632,7 +719,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 			},
 
 			Details:         detailsData,
-			Kind:            data.event.Kind,
+			Kind:            int(data.event.Kind),
 			KindDescription: data.kindDescription,
 		}
 
@@ -640,7 +727,7 @@ func renderEvent(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		log.Error().Int("templateId", int(data.templateId)).Msg("no way to render")
-		http.Error(w, "tried to render an unsupported template at render_event.go", 500)
+		http.Error(w, "tried to render an unsupported template", 500)
 		return
 	}
 

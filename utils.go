@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -9,14 +10,13 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	me "github.com/huantt/plaintext-extractor/markdown"
-	"github.com/nbd-wtf/go-nostr"
-	"github.com/nbd-wtf/go-nostr/nip19"
 	"github.com/puzpuzpuz/xsync/v3"
 	"mvdan.cc/xurls/v2"
 )
@@ -47,9 +47,10 @@ var (
 	markdownExtractor = me.NewExtractor()
 )
 
-var kindNames = map[int]string{
+var kindNames = map[nostr.Kind]string{
 	0:     "Metadata",
 	1:     "Short Text Note",
+	9:     "Chat Message",
 	2:     "Recommend Relay",
 	3:     "Contacts",
 	4:     "Encrypted Direct Messages",
@@ -58,6 +59,9 @@ var kindNames = map[int]string{
 	7:     "Reaction",
 	8:     "Badge Award",
 	11:    "Thread",
+	20:    "Picture",
+	21:    "Video",
+	22:    "Short Video",
 	40:    "Channel Creation",
 	41:    "Channel Metadata",
 	42:    "Channel Message",
@@ -78,7 +82,7 @@ var kindNames = map[int]string{
 	23194: "Wallet Request",
 	23195: "Wallet Response",
 	24133: "Nostr Connect",
-	30000: "Categorized People List",
+	30000: "Categorized Follow Set",
 	30001: "Categorized Bookmark List",
 	30008: "Profile Badges",
 	30009: "Badge Definition",
@@ -88,11 +92,14 @@ var kindNames = map[int]string{
 	30078: "Application-specific Data",
 	30818: "Wiki article",
 	30311: "Live Event",
+	39000: "Group Metadata",
+	39089: "Starter Pack",
 }
 
-var kindNIPs = map[int]string{
+var kindNIPs = map[nostr.Kind]string{
 	0:     "01",
 	1:     "01",
+	9:     "29",
 	2:     "01",
 	3:     "02",
 	4:     "04",
@@ -101,6 +108,9 @@ var kindNIPs = map[int]string{
 	7:     "25",
 	8:     "58",
 	11:    "7D",
+	20:    "68",
+	21:    "71",
+	22:    "71",
 	40:    "28",
 	41:    "28",
 	42:    "28",
@@ -131,6 +141,8 @@ var kindNIPs = map[int]string{
 	30078: "78",
 	30818: "54",
 	30311: "53",
+	39000: "29",
+	39089: "51",
 }
 
 type Style string
@@ -249,6 +261,11 @@ func replaceNostrURLsWithHTMLTags(matcher *regexp.Regexp, input string) string {
 func shortenNostrURLs(input string) string {
 	// match and replace npup1, nprofile1, note1, nevent1, etc
 	return nostrEveryMatcher.ReplaceAllStringFunc(input, func(match string) string {
+		if len(match) < 60 {
+			// broken, return as is
+			return match
+		}
+
 		nip19 := match[len("nostr:"):]
 		firstChars := nip19[:8]
 		lastChars := nip19[len(nip19)-4:]
@@ -286,6 +303,12 @@ func replaceUserReferencesWithNames(ctx context.Context, input []string, prefix 
 			nostrNpubNprofileMatcher.ReplaceAllStringFunc(line, func(match string) string {
 				submatch := nostrNpubNprofileMatcher.FindStringSubmatch(match)
 				nip19code := submatch[1]
+
+				if len(nip19code) < 60 {
+					// broken, return as is
+					return match
+				}
+
 				name, ok := getNameFromNip19(ctx, nip19code)
 				if ok {
 					return prefix + strings.ReplaceAll(name, " ", string(THIN_SPACE))
@@ -313,8 +336,8 @@ func renderQuotesAsHTML(ctx context.Context, input string, usingTelegramInstantV
 		defer cancel()
 		wg.Add(1)
 		go func() {
-			event, _, err := getEvent(ctx, nip19, false)
-			if err == nil {
+			event, _ := getEvent(ctx, nip19, false)
+			if event != nil {
 				quotedEvent := basicFormatting(submatches[0], false, usingTelegramInstantView, false)
 
 				var content string
@@ -460,32 +483,43 @@ func toJSONHTML(evt *nostr.Event) template.HTML {
 
 			// if it's tagging another event, pubkey or address, make it a clickable link
 			linkCls := "underline underline-offset-4 text-amber-700 dark:text-amber-100 hover:text-amber-600 dark:hover:text-amber-200"
+
 			if i == 1 && tag[0] == "e" && nostr.IsValid32ByteHex(item) {
 				var relayHints []string
-				var authorHint string
+				var authorHint nostr.PubKey
 				if len(tag) > 2 {
 					relayHints = []string{tag[2]}
 					if len(tag) > 4 {
-						authorHint = tag[4]
+						authorHint, _ = nostr.PubKeyFromHexCheap(tag[4])
 					}
 				}
-				nevent, _ := nip19.EncodeEvent(item, relayHints, authorHint)
+				id, _ := nostr.IDFromHex(item)
+				nevent := nip19.EncodeNevent(id, relayHints, authorHint)
 				tagsHTML += `<a class="` + linkCls + `" href="/` + nevent + `">"` + item + `"</a>`
-			} else if spl := strings.Split(item, ":"); i == 1 && tag[0] == "a" && len(spl) == 3 && nostr.IsValidPublicKey(spl[1]) {
+			} else if spl := strings.Split(item, ":"); i == 1 && tag[0] == "a" && len(spl) == 3 && nostr.IsValid32ByteHex(spl[1]) {
+				pointer, err := nostr.EntityPointerFromTag(tag)
+				if err == nil {
+					naddr := nip19.EncodePointer(pointer)
+					tagsHTML += `<a class="` + linkCls + `" href="/` + naddr + `">"` + item + `"</a>`
+				} else {
+					// otherwise just print normally
+					itemJSON, _ := json.Marshal(item)
+					tagsHTML += html.EscapeString(string(itemJSON))
+				}
+			} else if i == 1 && strings.ToLower(tag[0]) == "p" {
 				var relayHints []string
 				if len(tag) > 2 {
 					relayHints = []string{tag[2]}
 				}
-				kind, _ := strconv.Atoi(spl[0])
-				naddr, _ := nip19.EncodeEntity(spl[1], kind, spl[2], relayHints)
-				tagsHTML += `<a class="` + linkCls + `" href="/` + naddr + `">"` + item + `"</a>`
-			} else if i == 1 && strings.ToLower(tag[0]) == "p" && nostr.IsValidPublicKey(item) {
-				var relayHints []string
-				if len(tag) > 2 {
-					relayHints = []string{tag[2]}
+				pk, err := nostr.PubKeyFromHexCheap(tag[1])
+				if err == nil {
+					nprofile := nip19.EncodeNprofile(pk, relayHints)
+					tagsHTML += `<a class="` + linkCls + `" href="/` + nprofile + `">"` + item + `"</a>`
+				} else {
+					// otherwise just print normally
+					itemJSON, _ := json.Marshal(item)
+					tagsHTML += html.EscapeString(string(itemJSON))
 				}
-				nprofile, _ := nip19.EncodeProfile(item, relayHints)
-				tagsHTML += `<a class="` + linkCls + `" href="/` + nprofile + `">"` + item + `"</a>`
 			} else {
 				// otherwise just print normally
 				itemJSON, _ := json.Marshal(item)
@@ -520,7 +554,7 @@ func toJSONHTML(evt *nostr.Event) template.HTML {
   <span class="`+keyCls+`">"tags":</span> %s,
   <span class="`+keyCls+`">"content":</span> <span class="text-zinc-500 dark:text-zinc-50">%s</span>,
   <span class="`+keyCls+`">"sig":</span> <span class="text-zinc-500 dark:text-zinc-50 content">"%s"</span>
-}`, evt.ID, evt.PubKey, evt.CreatedAt, evt.Kind, tagsHTML, html.EscapeString(string(contentJSON)), evt.Sig),
+}`, evt.ID.Hex(), evt.PubKey.Hex(), evt.CreatedAt, evt.Kind, tagsHTML, html.EscapeString(string(contentJSON)), hex.EncodeToString(evt.Sig[:])),
 	)
 }
 

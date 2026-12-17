@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"fiatjaf.com/nostr/sdk"
 	"github.com/fogleman/gg"
 	"github.com/go-text/typesetting/shaping"
 	"github.com/golang/freetype/truetype"
-	"github.com/nbd-wtf/go-nostr/sdk"
 	"github.com/nfnt/resize"
 	xfont "golang.org/x/image/font"
 )
@@ -56,33 +56,22 @@ func renderImage(w http.ResponseWriter, r *http.Request) {
 		code = strings.TrimSuffix(code, ext)
 	}
 
-	data, err := grabData(ctx, code, false)
+	event, _, err := sys.FetchSpecificEventFromInput(ctx, code, sdk.FetchSpecificEventParameters{})
 	if err != nil {
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Err(err).Str("code", code).Msg("event error on render_image")
 		http.Error(w, "error fetching event: "+err.Error(), http.StatusNotFound)
+		return
+	} else if event == nil {
+		w.Header().Set("Cache-Control", "public, s-maxage=1200, max-age=1200")
 		log.Warn().Err(err).Str("code", code).Msg("event not found on render_image")
+		http.Error(w, "no event found", http.StatusNotFound)
 		return
 	}
 
-	// banned or unallowed conditions
-	if banned, _ := internal.isBannedEvent(data.event.ID); banned {
-		w.WriteHeader(http.StatusNotFound)
-		http.Error(w, "event banned", http.StatusNotFound)
-		return
-	}
-	if banned, _ := internal.isBannedPubkey(data.event.PubKey); banned {
-		w.WriteHeader(http.StatusNotFound)
-		http.Error(w, "pubkey banned", http.StatusNotFound)
-		return
-	}
-	hasURL := urlRegex.MatchString(data.event.Content)
-	if isMaliciousBridged(data.event.author) ||
-		(hasURL && hasProhibitedWordOrTag(data.event.Event)) ||
-		(hasURL && hasExplicitMedia(ctx, data.event.Event)) {
-		http.Error(w, "event is not allowed", http.StatusNotFound)
-		return
-	}
+	author := getMetadata(ctx, *event)
 
-	content := data.event.Content
+	content := event.Content
 	content = strings.Replace(content, "\r\n", "\n", -1)
 	content = multiNewlineRe.ReplaceAllString(content, "\n\n")
 	content = strings.Replace(content, "\t", "  ", -1)
@@ -100,7 +89,7 @@ func renderImage(w http.ResponseWriter, r *http.Request) {
 		string(INVISIBLE_SPACE),
 	)
 
-	img, err := drawImage(ctx, paragraphs, getPreviewStyle(r), data.event.author, data.event.CreatedAt.Time())
+	img, err := drawImage(ctx, paragraphs, getPreviewStyle(r), author, event.CreatedAt.Time())
 	if err != nil {
 		log.Warn().Err(err).Msg("failed to draw paragraphs as image")
 		http.Error(w, "error writing image!", 500)
@@ -108,7 +97,7 @@ func renderImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("Cache-Control", "max-age=604800")
+	w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
 
 	if err := png.Encode(w, img); err != nil {
 		log.Printf("error encoding image: %s", err)

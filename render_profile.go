@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"html"
 	"html/template"
 	"net/http"
 	"strings"
 	"time"
+
+	"fiatjaf.com/nostr/sdk"
 )
 
 func renderProfile(ctx context.Context, r *http.Request, w http.ResponseWriter, code string) {
@@ -24,30 +27,47 @@ func renderProfile(ctx context.Context, r *http.Request, w http.ResponseWriter, 
 		isRSS = true
 	}
 
-	profile, err := sys.FetchProfileFromInput(ctx, code)
-	if err != nil {
-		log.Warn().Err(err).Str("code", code).Msg("error fetching profile on render_profile")
-		w.Header().Set("Cache-Control", "max-age=60")
+	pp := sdk.InputToProfile(ctx, code)
+	if pp == nil {
+		log.Warn().Str("code", code).Msg("invalid profile code")
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=86400, max-age=86400")
 		w.WriteHeader(http.StatusNotFound)
-
-		errorTemplate(ErrorPageParams{Errors: err.Error(), Clients: generateClientList(999999, code)}).Render(ctx, w)
+		errorTemplate(ErrorPageParams{Errors: "invalid profile code", Clients: generateClientList(999999, code)}).Render(ctx, w)
 		return
-	} else if profile.Event != nil {
-		internal.scheduleEventExpiration(profile.Event.ID)
 	}
 
-	// banned or unallowed conditions
-	if banned, reason := internal.isBannedPubkey(profile.PubKey); banned {
-		w.Header().Set("Cache-Control", "max-age=60")
-		log.Warn().Err(err).Str("code", code).Str("reason", reason).Msg("pubkey banned")
+	if banned, reason := isPubkeyBanned(pp.PublicKey); banned {
+		deleteAllEventsFromPubKey(pp.PublicKey)
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Str("pubkey", pp.PublicKey.Hex()).Str("reason", reason).Msg("pubkey banned")
 		http.Error(w, "pubkey banned", http.StatusNotFound)
 		return
 	}
+
+	// Give metadata fetch only 5 seconds to avoid timing out the whole page
+	profileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	profile := sys.FetchProfileMetadata(profileCtx, pp.PublicKey)
+
+	// Check if profile metadata is missing
+	profileMissing := profile.Event == nil
+	if profileMissing {
+		// Trigger background fetch to populate cache for next request
+		go sys.FetchProfileMetadata(context.Background(), pp.PublicKey)
+	}
+
 	if isMaliciousBridged(profile) {
+		deleteAllEventsFromPubKey(pp.PublicKey)
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Str("pubkey", pp.PublicKey.Hex()).Msg("pubkey malicious bridged blocked")
 		http.Error(w, "profile is malicious", http.StatusNotFound)
 		return
 	}
 	if is, _ := isExplicitContent(ctx, profile.Picture); is {
+		deleteAllEventsFromPubKey(pp.PublicKey)
+		w.Header().Set("Cache-Control", "public, immutable, s-maxage=604800, max-age=604800")
+		log.Warn().Str("pubkey", pp.PublicKey.Hex()).Msg("pubkey explicit content blocked")
 		http.Error(w, "profile is not allowed", http.StatusNotFound)
 		return
 	}
@@ -55,41 +75,56 @@ func renderProfile(ctx context.Context, r *http.Request, w http.ResponseWriter, 
 	var createdAt string
 	if profile.Event != nil {
 		createdAt = profile.Event.CreatedAt.Time().Format("2006-01-02T15:04:05Z07:00")
+		w.Header().Set("ETag", profile.Event.ID.Hex())
 	}
 
 	var lastNotes []EnhancedEvent
-	var cacheControl string = "max-age=86400"
+	var justFetched bool
 	if !isEmbed {
-		var justFetched bool
 		lastNotes, justFetched = authorLastNotes(ctx, profile.PubKey)
-		if justFetched && profile.Event != nil {
-			cacheControl = "only-if-cached"
-		}
 	}
 
-	w.Header().Set("Cache-Control", cacheControl)
+	// Use short cache if notes were just fetched or profile metadata is missing
+	if justFetched || profileMissing {
+		w.Header().Set("Cache-Control", "public, s-maxage=5, max-age=5")
+	} else {
+		w.Header().Set("Cache-Control", "public, s-maxage=1800, max-age=1800, stale-while-revalidate=31536000")
+	}
 
+	var err error
 	if isSitemap {
 		w.Header().Add("content-type", "text/xml")
-		w.Write([]byte(XML_HEADER))
-		err = SitemapTemplate.Render(w, &SitemapPage{
-			Host:       s.Domain,
-			ModifiedAt: createdAt,
-			LastNotes:  lastNotes,
-		})
-	} else if isRSS {
-		w.Header().Add("content-type", "text/xml")
-		w.Write([]byte(XML_HEADER))
-		err = RSSTemplate.Render(w, &RSSPage{
+
+		var buf bytes.Buffer
+		buf.WriteString(XML_HEADER)
+		err = SitemapTemplate.Render(&buf, &SitemapPage{
 			Host:       s.Domain,
 			ModifiedAt: createdAt,
 			Metadata:   profile,
 			LastNotes:  lastNotes,
 		})
+		if err == nil {
+			w.Write(buf.Bytes())
+		}
+	} else if isRSS {
+		w.Header().Add("content-type", "text/xml")
+
+		var buf bytes.Buffer
+		buf.WriteString(XML_HEADER)
+		err = RSSTemplate.Render(&buf, &RSSPage{
+			Host:       s.Domain,
+			ModifiedAt: createdAt,
+			Metadata:   profile,
+			LastNotes:  lastNotes,
+		})
+		if err == nil {
+			w.Write(buf.Bytes())
+		}
 	} else {
 		w.Header().Add("content-type", "text/html")
 
 		nprofile := profile.Nprofile(ctx, sys, 2)
+		originalPath := strings.Split(strings.Split(r.URL.Path, "?")[0], "#")[0]
 		params := ProfilePageParams{
 			HeadParams: HeadParams{IsProfile: true},
 			Details: DetailsParams{
@@ -105,14 +140,16 @@ func renderProfile(ctx context.Context, r *http.Request, w http.ResponseWriter, 
 			NormalizedAuthorWebsiteURL: normalizeWebsiteURL(profile.Website),
 			RenderedAuthorAboutText:    template.HTML(basicFormatting(html.EscapeString(profile.About), false, false, false)),
 			Nprofile:                   nprofile,
+			OriginalPath:               originalPath,
 			AuthorRelays:               relaysPretty(ctx, profile.PubKey),
 			LastNotes:                  lastNotes,
+			FetchingNotes:              len(lastNotes) == 0 && justFetched,
 			Clients: generateClientList(0, nprofile,
 				func(c ClientReference, s string) string {
-					if c == nostrudel {
+					if c.ID == "nostrudel" {
 						s = strings.Replace(s, "/n/", "/u/", 1)
 					}
-					if c == primalWeb {
+					if c.ID == "primal-web" {
 						s = strings.Replace(
 							strings.Replace(s, "/e/", "/p/", 1),
 							nprofile, profile.Npub(), 1)

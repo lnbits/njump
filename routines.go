@@ -4,10 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/nbd-wtf/go-nostr"
+	"fiatjaf.com/nostr"
 )
 
-var npubsArchive = make([]string, 0, 5000)
+var npubsArchive map[nostr.PubKey]struct{}
 
 func updateArchives(ctx context.Context) {
 	for {
@@ -17,44 +17,35 @@ func updateArchives(ctx context.Context) {
 		case <-time.After(24 * time.Hour * 3):
 			log.Debug().Msg("refreshing the npubs archive")
 
-			for _, pubkey := range s.TrustedPubKeys {
+			pubkeySet := make(map[nostr.PubKey]struct{})
+			for _, pubkey := range s.trustedPubKeys {
 				ctx, cancel := context.WithTimeout(ctx, time.Second*4)
 				follows := sys.FetchFollowList(ctx, pubkey)
-				fla := &FollowListArchive{
-					Source:  pubkey,
-					Pubkeys: make([]string, 0, 2000),
-				}
 				for _, follow := range follows.Items {
-					fla.Pubkeys = append(fla.Pubkeys, follow.Pubkey)
+					pubkeySet[follow.Pubkey] = struct{}{}
 				}
 				cancel()
-
-				if err := internal.overwriteFollowListArchive(fla); err != nil {
-					log.Fatal().Err(err).Msg("failed to overwrite archived pubkeys")
-				}
 			}
+			npubsArchive = pubkeySet
 		}
 	}
 }
 
-func deleteOldCachedEvents(ctx context.Context) {
+func deleteOldCachedEvents(ctx context.Context, cacheRetentionDays int) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Hour * 6):
-			log.Debug().Msg("deleting old cached events")
-			if ids, err := internal.deleteExpiredEvents(nostr.Now()); err != nil {
-				log.Fatal().Err(err).Msg("failed to delete expired events")
-			} else {
-				if ch, err := sys.Store.QueryEvents(ctx, nostr.Filter{IDs: ids}); err != nil {
-					log.Fatal().Err(err).Strs("ids", ids).Msg("fail to delete cached events")
-				} else {
-					for evt := range ch {
-						if err := sys.Store.DeleteEvent(ctx, evt); err != nil {
-							log.Error().Err(err).Stringer("event", evt).Msg("failed to delete this cached event")
-						}
-					}
+			threshold := nostr.Now() - nostr.Timestamp(60*60*24*cacheRetentionDays)
+			log.Debug().Time("threshold", threshold.Time()).Int("cache_retention_days", cacheRetentionDays).Msg("deleting old cached events")
+			for evt := range sys.Store.QueryEvents(nostr.Filter{Until: threshold}, 999999) {
+				id := evt.ID
+
+				accessTime := sys.GetEventAccessTime(id)
+				if accessTime < threshold {
+					log.Info().Stringer("event", id).Time("last-access", accessTime.Time()).Msg("will delete")
+					deleteEvent(id)
 				}
 			}
 		}

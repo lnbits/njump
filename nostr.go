@@ -4,19 +4,28 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
 	"slices"
+	"strings"
 	"time"
 
-	"github.com/fiatjaf/eventstore/badger"
-	"github.com/nbd-wtf/go-nostr"
-	"github.com/nbd-wtf/go-nostr/sdk"
-	badger_kv "github.com/nbd-wtf/go-nostr/sdk/kvstore/badger"
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/lmdb"
+	"fiatjaf.com/nostr/nip19"
+	"fiatjaf.com/nostr/sdk"
+	bolt_kv "fiatjaf.com/nostr/sdk/kvstore/bbolt"
 )
 
+var userAgent = "njump@" + os.Getenv("DOMAIN") + " (https://github.com/fiatjaf/njump)"
+
 type RelayConfig struct {
-	Everything []string `json:"everything"`
-	Profiles   []string `json:"profiles"`
-	JustIds    []string `json:"justIds"`
+	RelayListRelays []string `json:"relay_list"`
+	Everything      []string `json:"everything"`
+	Profiles        []string `json:"profiles"`
+	JustIds         []string `json:"justIds"`
 }
 
 const DB_MAX_LIMIT = 500
@@ -35,67 +44,172 @@ var (
 		},
 	}
 
-	defaultTrustedPubKeys = []string{
-		"7bdef7be22dd8e59f4600e044aa53a1cf975a9dc7d27df5833bc77db784a5805", // dtonon
-		"3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d", // fiatjaf
-		"97c70a44366a6535c145b333f973ea86dfdc2d7a99da618c40c64705ad98e322", // hodlbod
-		"ee11a5dff40c19a555f41fe42b48f00e618c91225622ae37b6c2bb67b76c4e49", // Michael Dilger
-		"30c25d24b998c6b51253253fd66d7ceccc7e47ae3d8c540d2a914bec77e89b1d", // ----
+	defaultTrustedPubKeys = []nostr.PubKey{
+		nostr.MustPubKeyFromHex("7bdef7be22dd8e59f4600e044aa53a1cf975a9dc7d27df5833bc77db784a5805"), // dtonon
+		nostr.MustPubKeyFromHex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"), // fiatjaf
+		nostr.MustPubKeyFromHex("97c70a44366a6535c145b333f973ea86dfdc2d7a99da618c40c64705ad98e322"), // hodlbod
+		nostr.MustPubKeyFromHex("ee11a5dff40c19a555f41fe42b48f00e618c91225622ae37b6c2bb67b76c4e49"), // Michael Dilger
+		nostr.MustPubKeyFromHex("30c25d24b998c6b51253253fd66d7ceccc7e47ae3d8c540d2a914bec77e89b1d"), // ----
 	}
 )
 
+func isEventBanned(id nostr.ID) (bool, string) {
+	for evt := range sys.Store.QueryEvents(nostr.Filter{
+		Kinds:   []nostr.Kind{5},
+		Authors: s.trustedPubKeys,
+		Tags:    nostr.TagMap{"e": []string{id.Hex()}},
+	}, DB_MAX_LIMIT) {
+		return true, evt.Content
+	}
+	return false, ""
+}
+
+func isPubkeyBanned(pk nostr.PubKey) (bool, string) {
+	for evt := range sys.Store.QueryEvents(nostr.Filter{
+		Kinds:   []nostr.Kind{5},
+		Authors: s.trustedPubKeys,
+		Tags:    nostr.TagMap{"p": []string{pk.Hex()}},
+	}, DB_MAX_LIMIT) {
+		return true, evt.Content
+	}
+	return false, ""
+}
+
 func initSystem() func() {
-	db := &badger.BadgerBackend{
-		Path:     s.EventStorePath,
-		MaxLimit: DB_MAX_LIMIT,
+	db := &lmdb.LMDBBackend{
+		Path: s.EventStorePath,
 	}
 	if err := db.Init(); err != nil {
-		panic(err)
+		log.Fatal().Err(err).Msg("failed to init eventstore")
+		return func() {}
 	}
 
-	kv, err := badger_kv.NewStore(s.KVStorePath)
+	kv, err := bolt_kv.NewStore(s.KVStorePath)
 	if err != nil {
-		panic(err)
+		log.Fatal().Err(err).Msg("failed to init kvstore")
+		return func() {}
 	}
 
-	sys = sdk.NewSystem(
-		sdk.WithStore(db),
-		sdk.WithKVStore(kv),
-	)
+	sys = sdk.NewSystem()
+	sys.KVStore = kv
+	sys.Store = db
+
+	sys.Pool.QueryMiddleware = sys.TrackQueryAttempts
+	sys.Pool.EventMiddleware = sys.TrackEventHintsAndRelays
+	sys.Pool.DuplicateMiddleware = sys.TrackEventRelaysD
+	sys.Pool.RelayOptions = nostr.RelayOptions{
+		RequestHeader: http.Header{
+			"User-Agent": []string{userAgent},
+		},
+	}
 
 	return db.Close
 }
 
-func getEvent(ctx context.Context, code string, withRelays bool) (*nostr.Event, []string, error) {
-	evt, relays, err := sys.FetchSpecificEventFromInput(ctx, code, sdk.FetchSpecificEventParameters{
-		WithRelays: withRelays,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("couldn't find this event, did you include accurate relay or author hints in it?")
+func getEvent(ctx context.Context, code string, skipLocalStore bool) (*nostr.Event, error) {
+	var pointer nostr.Pointer
+	prefix, data, err := nip19.Decode(code)
+	if err == nil {
+		switch prefix {
+		case "nevent", "note":
+			pointer = data.(nostr.EventPointer)
+		case "naddr":
+			pointer = data.(nostr.EntityPointer)
+		default:
+			return nil, fmt.Errorf("invalid code '%s'", code)
+		}
+	} else {
+		if id, err := nostr.IDFromHex(code); err == nil {
+			pointer = nostr.EventPointer{ID: id}
+		} else {
+			return nil, fmt.Errorf("failed to decode '%s': %w", code, err)
+		}
 	}
 
-	if !withRelays {
-		return evt, nil, nil
+	// pre-ban before fetching
+	var hasCheckedAuthor bool
+	var hasCheckedID bool
+	var preauthor nostr.PubKey
+	switch p := pointer.(type) {
+	case nostr.EventPointer:
+		if banned, _ := isEventBanned(p.ID); banned {
+			deleteEvent(p.ID)
+			return nil, fmt.Errorf("event is banned")
+		}
+		hasCheckedID = true
+		preauthor = p.Author
+	case nostr.EntityPointer:
+		preauthor = p.PublicKey
+	case nostr.ProfilePointer:
+		preauthor = p.PublicKey
+	}
+	if preauthor != nostr.ZeroPK {
+		if banned, _ := isPubkeyBanned(preauthor); banned {
+			deleteAllEventsFromPubKey(preauthor)
+			return nil, fmt.Errorf("pubkey is banned")
+		}
+		hasCheckedAuthor = true
 	}
 
-	if relays == nil {
-		return evt, internal.getRelaysForEvent(evt.ID), nil
+	// first check localstore
+	var event *nostr.Event
+	if !skipLocalStore {
+		for evt := range sys.Store.QueryEvents(pointer.AsFilter(), 1) {
+			event = &evt
+			break
+		}
 	}
 
-	// save relays if we got them
-	allRelays := internal.attachRelaysToEvent(evt.ID, relays...)
+	// otherwise try the relays
+	if event == nil {
+		await(ctx)
 
-	return evt, allRelays, nil
+		evt, _, err := sys.FetchSpecificEvent(ctx, pointer, sdk.FetchSpecificEventParameters{
+			SkipLocalStore:   true,
+			SaveToLocalStore: !skipLocalStore,
+		})
+		if err != nil {
+			return evt, err
+		}
+		event = evt
+	}
+
+	if event != nil {
+		// do banned checks again if necessary
+		if !hasCheckedAuthor {
+			if banned, _ := isPubkeyBanned(event.PubKey); banned {
+				deleteAllEventsFromPubKey(event.PubKey)
+				return nil, fmt.Errorf("pubkey is banned")
+			}
+		}
+		if !hasCheckedID {
+			if banned, _ := isEventBanned(event.ID); banned {
+				deleteEvent(event.ID)
+				return nil, fmt.Errorf("event is banned")
+			}
+		}
+	}
+
+	return event, err
 }
 
-func authorLastNotes(ctx context.Context, pubkey string) (lastNotes []EnhancedEvent, justFetched bool) {
+func getMetadata(ctx context.Context, event nostr.Event) sdk.ProfileMetadata {
+	if event.Kind == 0 {
+		spm, _ := sdk.ParseMetadata(event)
+		return spm
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, time.Second*3)
+		defer cancel()
+		return sys.FetchProfileMetadata(ctx, event.PubKey)
+	}
+}
+
+func authorLastNotes(ctx context.Context, pubkey nostr.PubKey) (lastNotes []EnhancedEvent, justFetched bool) {
 	limit := 100
 
-	go sys.FetchProfileMetadata(ctx, pubkey) // fetch this before so the cache is filled for later
-
 	filter := nostr.Filter{
-		Kinds:   []int{nostr.KindTextNote},
-		Authors: []string{pubkey},
+		Kinds:   []nostr.Kind{nostr.KindTextNote},
+		Authors: []nostr.PubKey{pubkey},
 		Limit:   limit,
 	}
 
@@ -103,17 +217,16 @@ func authorLastNotes(ctx context.Context, pubkey string) (lastNotes []EnhancedEv
 	latestTimestamp := nostr.Timestamp(0)
 
 	// fetch from local store if available
-	ch, err := sys.Store.QueryEvents(ctx, filter)
-	if err == nil {
-		evt, has := <-ch
-		if has {
-			lastNotes = append(lastNotes, NewEnhancedEvent(ctx, evt))
-			latestTimestamp = evt.CreatedAt
-			for evt = range ch {
-				lastNotes = append(lastNotes, NewEnhancedEvent(ctx, evt))
-			}
+	next, done := iter.Pull(sys.Store.QueryEvents(filter, DB_MAX_LIMIT))
+	evt, has := next()
+	if has {
+		lastNotes = append(lastNotes, NewEnhancedEventWithoutMetadata(evt))
+		latestTimestamp = evt.CreatedAt
+		for evt, more := next(); more; evt, more = next() {
+			lastNotes = append(lastNotes, NewEnhancedEventWithoutMetadata(evt))
 		}
 	}
+	done()
 
 	if (len(lastNotes) < limit/10) ||
 		(len(lastNotes) < limit/5 && latestTimestamp > nostr.Now()-60*60*24*2) ||
@@ -130,7 +243,7 @@ func authorLastNotes(ctx context.Context, pubkey string) (lastNotes []EnhancedEv
 				relays = appendUnique(relays, sys.FallbackRelays.Next())
 			}
 
-			ch := sys.Pool.FetchMany(ctx, relays, filter, nostr.WithLabel("authorlast"))
+			ch := sys.Pool.FetchMany(ctx, relays, filter, nostr.SubscriptionOptions{Label: "authorlast"})
 		out:
 			for {
 				select {
@@ -139,12 +252,14 @@ func authorLastNotes(ctx context.Context, pubkey string) (lastNotes []EnhancedEv
 						break out
 					}
 
-					ee := NewEnhancedEvent(ctx, ie.Event)
-					ee.relays = appendUnique([]string{ie.Relay.URL}, internal.getRelaysForEvent(ie.Event.ID)...)
+					ee := NewEnhancedEventWithoutMetadata(ie.Event)
+					ee.relays = appendUnique([]string{ie.Relay.URL}, sys.GetEventRelays(ie.Event.ID)...)
 					lastNotes = append(lastNotes, ee)
 
-					sys.Store.SaveEvent(ctx, ie.Event)
-					internal.attachRelaysToEvent(ie.Event.ID, ie.Relay.URL)
+					sys.Store.SaveEvent(ie.Event)
+
+					// track this only the first time this event is downloaded for the profile page so we keep these fresh
+					sys.TrackEventAccessTime(ie.Event.ID)
 				case <-ctx.Done():
 					break out
 				}
@@ -155,43 +270,41 @@ func authorLastNotes(ctx context.Context, pubkey string) (lastNotes []EnhancedEv
 	return lastNotes, justFetched
 }
 
-func relayLastNotes(ctx context.Context, hostname string, limit int) iter.Seq[*nostr.Event] {
+func relayLastNotes(ctx context.Context, hostname string, limit int) iter.Seq[nostr.Event] {
 	ctx, cancel := context.WithTimeout(ctx, time.Second*4)
 
-	return func(yield func(*nostr.Event) bool) {
+	url := nostr.NormalizeURL(hostname)
+	return func(yield func(nostr.Event) bool) {
 		defer cancel()
 
-		for id := range internal.getEventsInRelay(hostname) {
-			res, _ := sys.StoreRelay.QuerySync(ctx, nostr.Filter{IDs: []string{id}})
-			if len(res) == 0 {
-				internal.notCached(id)
-				continue
-			}
-			limit--
-			if !yield(res[0]) {
-				return
-			}
-			if limit == 0 {
-				return
+		for evt := range sys.Store.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{1, 1111}}, 99999) {
+			if slices.Contains(sys.GetEventRelays(evt.ID), url) {
+				limit--
+
+				if !yield(evt) {
+					return
+				}
+				if limit == 0 {
+					return
+				}
 			}
 		}
 
-		if limit > 0 {
+		if limit > 40 {
+			await(ctx)
+
 			limit = max(limit, 50)
 
 			if relay, err := sys.Pool.EnsureRelay(hostname); err == nil {
-				ch, err := relay.QueryEvents(ctx, nostr.Filter{
-					Kinds: []int{1},
+				for evt := range relay.QueryEvents(nostr.Filter{
+					Kinds: []nostr.Kind{1},
 					Limit: limit,
-				})
-				if err != nil {
-					log.Error().Err(err).Stringer("relay", relay).Msg("failed to fetch relay notes")
-					return
-				}
+				}) {
+					sys.Store.SaveEvent(evt)
 
-				for evt := range ch {
-					sys.StoreRelay.Publish(ctx, *evt)
-					internal.attachRelaysToEvent(evt.ID, hostname)
+					// track this only the first time this event is downloaded for the relay page so we keep these fresh
+					sys.TrackEventAccessTime(evt.ID)
+
 					if !yield(evt) {
 						return
 					}
@@ -201,9 +314,13 @@ func relayLastNotes(ctx context.Context, hostname string, limit int) iter.Seq[*n
 	}
 }
 
-func relaysPretty(ctx context.Context, pubkey string) []string {
+func relaysPretty(ctx context.Context, pubkey nostr.PubKey) []string {
 	s := make([]string, 0, 3)
 	for _, url := range sys.FetchOutboxRelays(ctx, pubkey, 3) {
+		// Skip localhost URLs
+		if isInvalidUrl(url) {
+			continue
+		}
 		trimmed := trimProtocolAndEndingSlash(url)
 		if slices.Contains(s, trimmed) {
 			continue
@@ -211,4 +328,42 @@ func relaysPretty(ctx context.Context, pubkey string) []string {
 		s = append(s, trimmed)
 	}
 	return s
+}
+
+func isInvalidUrl(urlStr string) bool {
+	u, err := url.Parse(urlStr)
+	// Check for malformed URLs
+	if err != nil {
+		return true
+	}
+
+	host := u.Hostname()
+
+	// Check for localhost URLs
+	if host == "localhost" ||
+		strings.HasPrefix(host, "127.") ||
+		host == "::1" {
+		return true
+	}
+
+	// Check for private IPs
+	private := []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"fc00::/7",
+	}
+
+	ip := net.ParseIP(host)
+	if ip != nil {
+		for _, cidr := range private {
+			_, subnet, _ := net.ParseCIDR(cidr)
+			if subnet.Contains(ip) {
+				return true
+			}
+		}
+	}
+
+	return false
 }

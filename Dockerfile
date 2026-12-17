@@ -16,7 +16,7 @@ RUN npm install tailwindcss
 RUN npx tailwind -i base.css -o tailwind-bundle.min.css --minify
 
 #### Go build stage
-FROM golang:1.24.2-alpine AS gobuilder
+FROM golang:1-alpine AS gobuilder
 
 # Add package
 RUN apk add --no-cache autoconf automake libtool build-base musl-dev git
@@ -50,9 +50,6 @@ WORKDIR /root
 
 # Copy Go binary
 COPY --from=gobuilder /app/main .
-
-# Copy relay config
-COPY --from=gobuilder /app/relay-config.json.sample relay-config.json
 
 # Expose port
 EXPOSE 2999

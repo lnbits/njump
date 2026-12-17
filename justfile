@@ -1,13 +1,13 @@
 export PATH := "./node_modules/.bin:" + env_var('PATH')
 
 dev tags='':
-    fd 'go|templ|base.css' | entr -r bash -c 'templ generate && go build -tags={{tags}} -o /tmp/njump && TAILWIND_DEBUG=true PORT=3001 /tmp/njump'
+    fd 'go|templ|base.css' | entr -r bash -c 'templ generate && go build -tags={{tags}} -o /tmp/njump && TAILWIND_DEBUG=true PORT=3001 DOMAIN=localhost:3001 /tmp/njump'
 
 build: templ tailwind
     go build -o ./njump
 
 deploy target: templ tailwind
-    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC=$(which musl-gcc) go build -tags='libsecp256k1' -ldflags="-s -w -linkmode external -extldflags '-static' -X main.compileTimeTs=$(date '+%s')" -o ./njump
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC=$(which musl-gcc) go build -tags='libsecp256k1' -ldflags="-linkmode external -extldflags '-static' -X main.compileTimeTs=$(date '+%s')" -o ./njump
     scp njump {{target}}:njump/njump-new
     ssh {{target}} 'systemctl stop njump'
     ssh {{target}} 'mv njump/njump-new njump/njump'
